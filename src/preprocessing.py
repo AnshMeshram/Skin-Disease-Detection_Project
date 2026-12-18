@@ -2,7 +2,6 @@ from pathlib import Path
 from typing import Any
 
 import cv2
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from PIL import Image
@@ -20,7 +19,8 @@ def _assert_bgr_u8(arr: np.ndarray) -> None:
 
 
 def _assert_no_nan(arr: np.ndarray) -> None:
-    assert not np.any(np.isnan(arr.astype(float))), "NaN in output"
+    if np.issubdtype(arr.dtype, np.inexact):
+        assert not np.isnan(arr).any(), "NaN in output"
 
 
 def _to_bgr_uint8(img_input: Any) -> np.ndarray:
@@ -37,7 +37,6 @@ def _to_bgr_uint8(img_input: Any) -> np.ndarray:
 
 def resize_image(img_bgr: np.ndarray, size: int = 300) -> np.ndarray:
     img_bgr = _to_bgr_uint8(img_bgr)
-    original_shape = img_bgr.shape
 
     interpolation = cv2.INTER_AREA
     if img_bgr.shape[0] < size or img_bgr.shape[1] < size:
@@ -47,7 +46,6 @@ def resize_image(img_bgr: np.ndarray, size: int = 300) -> np.ndarray:
     assert out.shape == (size, size, 3)
     assert out.dtype == np.uint8
     _assert_no_nan(out)
-    print(f"Resize: {original_shape} -> {out.shape}")
     return out
 
 
@@ -98,7 +96,6 @@ def apply_clahe(
     assert out.dtype == np.uint8, f"Expected uint8, got {out.dtype}"
     assert out.shape == img_bgr.shape
     _assert_no_nan(out)
-    print(f"CLAHE applied: clip_limit={clip_limit}, tile={tile_grid_size}")
     return out
 
 
@@ -113,7 +110,6 @@ def remove_hair(img_bgr: np.ndarray, kernel_size: int = 17, inpaint_radius: int 
     assert out.shape == img_bgr.shape
     assert out.dtype == np.uint8
     _assert_no_nan(out)
-    print(f"Hair removal: {int(hair_mask.sum() // 255)} hair pixels inpainted")
     return out
 
 
@@ -151,8 +147,10 @@ def run_full_pipeline(
     config: dict | None = None,
     save_intermediates: bool = False,
     out_dir: str | Path | None = None,
+    *,
+    images_only: bool = False,
 ) -> dict[str, Any]:
-    """Runs all 6 steps in exact order and returns all stage artifacts."""
+    """Return the five image stages, plus normalized data unless images_only is set."""
     config = config or {}
     processing_log: list[str] = []
 
@@ -192,6 +190,19 @@ def run_full_pipeline(
     )
     processing_log.append("Step 5: remove_hair")
 
+    images = {
+        "original": step1 if step1.shape[:2] == (300, 300) else resize_image(img_bgr, size=300),
+        "step1_resized": step1,
+        "step2_denoised": step2,
+        "step3_lab": step3["lab"],
+        "step3_hsv": step3["hsv"],
+        "step4_clahe": step4,
+        "step5_no_hair": step5,
+    }
+    if images_only:
+        # Live classification performs its own 192px validation normalization.
+        return images
+
     step6 = normalise_image(step5)
     step6_tensor = to_tensor_gpu(step6, device=str(config.get("device", "cuda")))
     processing_log.append("Step 6: normalise_image")
@@ -210,13 +221,7 @@ def run_full_pipeline(
         _save_intermediate(out_path / "step5_no_hair.png", step5)
 
     return {
-        "original": resize_image(img_bgr, size=300),
-        "step1_resized": step1,
-        "step2_denoised": step2,
-        "step3_lab": step3["lab"],
-        "step3_hsv": step3["hsv"],
-        "step4_clahe": step4,
-        "step5_no_hair": step5,
+        **images,
         "step6_normalised": step6,
         "step6_tensor": step6_tensor,
         "processing_log": processing_log,
@@ -246,6 +251,8 @@ def preprocess_pil(pil_image: Image.Image, config: dict | None = None) -> Image.
 
 
 def save_pipeline_comparison(img_path: str, out_path: str, config: dict | None = None) -> None:
+    import matplotlib.pyplot as plt
+
     result = run_full_pipeline(img_path, config=config)
     stages = [
         ("Original", cv2.cvtColor(result["original"], cv2.COLOR_BGR2RGB)),

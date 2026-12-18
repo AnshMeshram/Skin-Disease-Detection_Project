@@ -1,0 +1,14 @@
+# CPU-only inference and vector PDF generation. Research uses requirements.txt.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.8.0+cpu
+torchvision==0.23.0+cpu
+filelock==3.25.2
+fastapi==0.121.3
+starlette==0.50.0
+uvicorn==0.32.1
+python-multipart==0.0.22
+PyYAML==6.0.3
+numpy==2.4.3
+opencv-python-headless==4.13.0.92
+Pillow==12.1.1
+matplotlib==3.10.8

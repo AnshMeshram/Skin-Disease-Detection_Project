@@ -4,7 +4,11 @@ const BASE = import.meta.env.VITE_API_URL || "http://localhost:8080";
 export async function checkHealth() {
   const res = await fetch(`${BASE}/health`);
   if (!res.ok) throw new Error("API offline");
-  return res.json(); // { status, model_loaded, classes }
+  const health = await res.json();
+  if (!health.model_loaded || health.backend_ready === false) {
+    throw new Error(health.model_error || "Model is loading");
+  }
+  return health;
 }
 
 export async function predictImage(file) {
@@ -15,9 +19,17 @@ export async function predictImage(file) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || `HTTP ${res.status}`);
   }
-  return res.json();
-  // Returns: { status, prediction, class_index, confidence, is_uncertain,
-  //            probabilities, preprocessing_applied }
+  const result = await res.json();
+  // The model returns ordered class codes. Results and PDF components use label keys.
+  const labels = {
+    MEL: "melanoma", NV: "nevus", BCC: "basal_cell_carcinoma",
+    AK: "actinic_keratosis", BKL: "benign_keratosis", DF: "dermatofibroma",
+    VASC: "vascular_lesion", SCC: "squamous_cell_carcinoma", Healthy: "healthy",
+  };
+  result.probabilities = Object.fromEntries(
+    Object.entries(result.probabilities).map(([code, value]) => [labels[code] ?? code, value]),
+  );
+  return result;
 }
 
 export async function getMetrics(model = null, fold = null) {

@@ -23,8 +23,6 @@ export default function ClinicalReportCard({
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const reportRef = useRef(null);
 
-  if (!isOpen || !result) return null;
-
   const reportId = useMemo(() => {
     return 'TR-AI-' + Math.random().toString(36).substring(2, 7).toUpperCase();
   }, []);
@@ -38,6 +36,8 @@ export default function ClinicalReportCard({
       minute: '2-digit'
     });
   }, []);
+
+  if (!isOpen || !result) return null;
 
   const probs = result.probabilities || {};
   const sortedProbs = [

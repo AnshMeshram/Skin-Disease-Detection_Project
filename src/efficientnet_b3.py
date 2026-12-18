@@ -1,20 +1,7 @@
-import math
 from typing import List
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-
-try:
-    import timm
-except Exception:
-    timm = None
-
-try:
-    from torchvision.models import efficientnet_b3, EfficientNet_B3_Weights
-except Exception:
-    efficientnet_b3 = None
-    EfficientNet_B3_Weights = None
 
 
 class SoftAttentionUnit(nn.Module):
@@ -69,8 +56,7 @@ class _TimmEffNetV2B3Trunk(nn.Module):
 
     def __init__(self, pretrained: bool = True):
         super().__init__()
-        if timm is None:
-            raise ImportError("timm is not available")
+        import timm
 
         model = None
         for model_name in ["efficientnetv2_b3", "tf_efficientnetv2_b3", "efficientnet_b3"]:
@@ -100,12 +86,12 @@ class _TimmEffNetV2B3Trunk(nn.Module):
 
 
 class _TorchvisionEffNetB3Trunk(nn.Module):
-    """Fallback trunk: torchvision efficientnet_b3 features[:-1]."""
+    """Torchvision efficientnet_b3 features[:-1], as saved in the Fold 4 release."""
 
     def __init__(self, pretrained: bool = True):
         super().__init__()
-        if efficientnet_b3 is None:
-            raise ImportError("torchvision efficientnet_b3 is not available")
+        from torchvision.models import EfficientNet_B3_Weights, efficientnet_b3
+
         weights = EfficientNet_B3_Weights.IMAGENET1K_V1 if pretrained and EfficientNet_B3_Weights is not None else None
         model = efficientnet_b3(weights=weights)
         self.features = nn.Sequential(*list(model.features.children())[:-1])
@@ -116,20 +102,22 @@ class _TorchvisionEffNetB3Trunk(nn.Module):
 
 
 class SkinEfficientNetB3(nn.Module):
-    def __init__(self, num_classes: int = 9, pretrained: bool = True, K: int = 16, dropout: float = 0.5):
+    def __init__(self, num_classes: int = 9, pretrained: bool = True, K: int = 16,
+                 dropout: float = 0.5, *, backbone: str = "auto"):
         super().__init__()
 
-        if timm is not None:
+        if backbone == "torchvision":
+            self.backbone = _TorchvisionEffNetB3Trunk(pretrained=pretrained)
+        elif backbone == "auto":
+            # Preserve the original training selection. Deployment never guesses.
             try:
                 self.backbone = _TimmEffNetV2B3Trunk(pretrained=pretrained)
-                feat_dim = self.backbone.out_channels
             except Exception:
                 self.backbone = _TorchvisionEffNetB3Trunk(pretrained=pretrained)
-                feat_dim = self.backbone.out_channels
         else:
-            self.backbone = _TorchvisionEffNetB3Trunk(pretrained=pretrained)
-            feat_dim = self.backbone.out_channels
+            raise ValueError(f"Unsupported EfficientNet backbone: {backbone}")
 
+        feat_dim = self.backbone.out_channels
         self.feat_dim = feat_dim
         self.sa = SoftAttentionBlock(feat_dim, K=K, dropout=dropout)
         self.pool = nn.AdaptiveAvgPool2d((1, 1))

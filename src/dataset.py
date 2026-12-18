@@ -20,9 +20,7 @@ except Exception:
 from sklearn.model_selection import StratifiedKFold
 from sklearn.model_selection import train_test_split
 
-
-DISEASE_CLASSES = ["MEL", "NV", "BCC", "AK", "BKL", "DF", "VASC", "SCC"]
-CLASS_NAMES = DISEASE_CLASSES + ["Healthy"]
+from src.inference import CLASS_NAMES, DISEASE_CLASSES, MEAN, STD
 
 
 def detect_disease_columns(csv_path: str) -> list[str]:
@@ -176,7 +174,7 @@ def get_albumentations_train(config: dict):
                 random_crop,
                 coarse,
                 A.GaussianBlur(blur_limit=(3, 5), p=0.2),
-                A.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+                A.Normalize(mean=MEAN, std=STD),
                 ToTensorV2(),
             ],
         )
@@ -191,7 +189,7 @@ def get_albumentations_val(config: dict):
             list[Any],
             [
                 A.Resize(image_size, image_size),
-                A.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+                A.Normalize(mean=MEAN, std=STD),
                 ToTensorV2(),
             ],
         )

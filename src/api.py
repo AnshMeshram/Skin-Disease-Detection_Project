@@ -2,24 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
+import gc
 import json
 import os
-import urllib.request
+import re
+import threading
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-import cv2
-import numpy as np
-import torch
 import yaml
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
-from PIL import Image, UnidentifiedImageError
+from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
-from src.dataset import CLASS_NAMES
-from src.live_detection import LiveDetector, load_runtime_predictor
+from src.checkpoint import ensure_release
+from src.inference import CLASS_NAMES
+from src.memory import log_memory
 
 
 PREDICTION_LABELS = {
@@ -34,7 +36,80 @@ PREDICTION_LABELS = {
     "Healthy": "healthy",
 }
 
-app = FastAPI(title="Skin Disease Detection API", version="1.0")
+_model = None
+_detector = None
+_config = None
+_model_loading = False
+_model_error: str | None = None
+_load_lock = threading.Lock()
+MAX_FILE = 5 * 1024 * 1024
+MAX_BODY = MAX_FILE + 16 * 1024
+MAX_PDF_BODY = 12 * 1024 * 1024
+
+
+@asynccontextmanager
+async def lifespan(app):
+    global _model_loading
+    log_memory("FastAPI startup")
+    _model_loading = _detector is None
+    loader = asyncio.create_task(asyncio.to_thread(_load_model_sync))
+    try:
+        yield
+    finally:
+        await loader
+
+
+class RequestLimits:
+    """Reject excess work before FastAPI reads multipart data or JSON."""
+
+    def __init__(self, app):
+        self.app = app
+        self.busy = asyncio.Lock()
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if scope["type"] != "http" or path not in ("/predict", "/generate_pdf", "/metrics/latest"):
+            await self.app(scope, receive, send)
+            return
+
+        async def reject(status, detail):
+            headers = {"Retry-After": "2"} if status in (429, 503) else {}
+            await JSONResponse({"detail": detail}, status_code=status, headers=headers)(scope, receive, send)
+
+        if _detector is None and (path == "/predict" or app.state.render):
+            await reject(503, _model_error or "Model is loading. Retry when /health reports backend_ready.")
+            return
+        if self.busy.locked():
+            await reject(429, "Backend is busy. Please retry shortly.")
+            return
+        limit = MAX_PDF_BODY if path == "/generate_pdf" else MAX_BODY
+        length = dict(scope["headers"]).get(b"content-length", b"0")
+        if not length.isdigit() or len(length) > 16 or int(length) > limit:
+            await reject(413, "Request body too large")
+            return
+
+        total = 0
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 30
+
+        async def limited_receive():
+            nonlocal total
+            try:
+                message = await asyncio.wait_for(receive(), timeout=deadline - loop.time())
+            except asyncio.TimeoutError as exc:
+                raise HTTPException(408, "Upload timed out") from exc
+            total += len(message.get("body", b""))
+            if total > limit:
+                raise HTTPException(413, "Request body too large")
+            return message
+
+        async with self.busy:
+            await self.app(scope, limited_receive, send)
+
+
+app = FastAPI(title="Skin Disease Detection API", version="1.0", lifespan=lifespan)
+app.state.render = False
+app.add_middleware(RequestLimits)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -42,42 +117,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-_model = None
-_detector: LiveDetector | None = None
-_config = None
-_class_names = ["MEL", "NV", "BCC", "AK", "BKL", "DF", "VASC", "SCC", "Healthy"]
-_model_loading = False
-_model_error: str | None = None
-
-
-def _checkpoint_candidates(model_name: str, fold: int) -> list[Path]:
-    out_root = Path(_config.get("data", {}).get("output_dir", "outputs")) if _config else Path("outputs")
-    return [
-        out_root / model_name / f"fold_{fold}" / "best.pth",
-        out_root / model_name / f"fold_{fold}" / "latest.pth",
-        out_root / "models" / model_name / f"fold_{fold}" / "best.pth",
-    ]
-
-
-def _ensure_checkpoint_available(model_name: str, fold: int) -> Path | None:
-    candidates = _checkpoint_candidates(model_name, fold)
-    existing = next((p for p in candidates if p.exists()), None)
-    if existing is not None:
-        return existing
-
-    weights_url = os.environ.get("MODEL_WEIGHTS_URL")
-    if not weights_url:
-        return None
-
-    target = candidates[0]
-    target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        urllib.request.urlretrieve(weights_url, target)
-        return target if target.exists() else None
-    except Exception as exc:
-        print(f"Weights download failed: {exc}")
-        return None
 
 
 def _load_config(config_path: str = "config.yaml") -> dict:
@@ -91,6 +130,8 @@ def _load_config(config_path: str = "config.yaml") -> dict:
 def _resolve_monitor_run(model: str | None, fold: int | None) -> tuple[dict, str, int, Path]:
     cfg = _config if _config is not None else _load_config("config.yaml")
     model_name = str(model or cfg.get("model", "efficientnet_b3"))
+    if model_name not in {"efficientnet_b3", "convnext_tiny", "inception_v3"}:
+        raise HTTPException(400, "Unknown model")
     monitor_cfg = cfg.get("monitor", {})
     fold_id = int(fold) if fold is not None else int(monitor_cfg.get("fold", 0))
     out_root = Path(cfg.get("data", {}).get("output_dir", "outputs"))
@@ -123,7 +164,9 @@ def _read_checkpoint(path: Path) -> dict | None:
     if not path.exists():
         return None
     try:
-        ckpt = torch.load(path, map_location="cpu")
+        import torch
+
+        ckpt = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
     except Exception as e:
         return {"path": str(path), "error": str(e)}
 
@@ -147,59 +190,77 @@ def _tail(series: list, max_len: int = 200) -> list:
 
 def _load_model_sync():
     global _model, _config, _detector, _model_loading, _model_error
-    _model_loading = True
-    _model_error = None
+    if not _load_lock.acquire(blocking=False):
+        return
     try:
-        _config = _load_config("config.yaml")
-        model_name = str(_config.get("model", "efficientnet_b3"))
-        live_cfg = _config.get("live", {})
-        use_ensemble = bool(live_cfg.get("use_ensemble", False))
-        fold = int(live_cfg.get("fold", 0))
+        if _detector is not None:
+            return
+        _model_loading = True
+        _model_error = None
+        _config = _load_config()
+        model_name = _config["model"]
+        live = _config["live"]
+        fold = int(live["fold"])
+        ensemble = bool(live.get("use_ensemble", False))
+        release_path = None
+        if app.state.render:
+            if (model_name, fold, ensemble, _config["image_size"], _config["num_classes"]) != (
+                "efficientnet_b3", 4, False, 192, len(CLASS_NAMES)
+            ):
+                raise ValueError("Render requires single EfficientNet-B3 Fold 4, 192px and nine classes")
 
-        if use_ensemble:
-            archs = _config.get("architectures") or ["efficientnet_b3", "inception_v3", "convnext_tiny"]
-            if isinstance(archs, str):
-                archs = [archs]
-            for arch in archs:
-                _ensure_checkpoint_available(str(arch), fold)
-        else:
-            _ensure_checkpoint_available(model_name, fold)
+        log_memory("before PyTorch import")
+        import torch
 
-        _model = load_runtime_predictor(
-            _config,
-            model_name=model_name,
-            use_ensemble=use_ensemble,
-            fold=fold,
+        log_memory("after PyTorch import")
+        if app.state.render:
+            torch.set_num_threads(1)
+            if torch.get_num_interop_threads() != 1:
+                torch.set_num_interop_threads(1)
+        import cv2
+        from src.live_detection import LiveDetector, load_runtime_predictor
+
+        if app.state.render:
+            cv2.setNumThreads(1)
+        log_memory("after inference imports")
+        if app.state.render or (os.getenv("MODEL_WEIGHTS_URL") and not ensemble
+                                and model_name == "efficientnet_b3" and fold == 4):
+            root = Path(_config["data"]["output_dir"])
+            release_path = ensure_release(root / model_name / f"fold_{fold}" / "best.pth")
+
+        model = load_runtime_predictor(_config, model_name, ensemble, fold, release_path=release_path)
+        detector = LiveDetector(
+            model, _config, device="cpu" if release_path else None,
+            preview_limit=768 if app.state.render else None,
         )
-        _detector = LiveDetector(_model, _config)
-        print(f"Model loaded: {model_name} fold {fold}")
-    except Exception as e:
-        _model = None
-        _detector = None
-        _model_error = str(e)
-        print(f"API model loading warning: model not loaded ({e})")
+        log_memory("after detector initialization")
+        _model, _detector = model, detector
+        log_memory("backend ready")
+    except Exception as exc:
+        _model = _detector = None
+        _model_error = f"{type(exc).__name__}: {exc}"[:500]
+        print(f"Backend initialization failed: {_model_error}", flush=True)
+        log_memory("initialization failed")
     finally:
         _model_loading = False
-
-
-@app.on_event("startup")
-async def load_model():
-    asyncio.create_task(asyncio.to_thread(_load_model_sync))
+        _load_lock.release()
 
 
 @app.get("/health")
 async def health():
+    ready = _model is not None and _detector is not None
     return {
         "status": "ok",
-        "model_loaded": _model is not None,
-        "model_loading": _model_loading,
+        "backend_ready": ready,
+        "model_loaded": ready,
+        "model_loading": _model_loading and not ready,
         "model_error": _model_error,
-        "classes": 9,
+        "classes": len(CLASS_NAMES),
     }
 
 
 @app.get("/metrics/latest")
-async def latest_metrics(model: str | None = Query(None), fold: int | None = Query(None)):
+def latest_metrics(model: str | None = Query(None), fold: int | None = Query(None)):
     _, model_name, fold_id, run_dir = _resolve_monitor_run(model, fold)
     history = _read_history(run_dir)
 
@@ -445,89 +506,160 @@ async def dashboard():
     return HTMLResponse(content=html)
 
 
-def _bgr_to_b64(img_bgr: np.ndarray) -> str:
-    """Encode a BGR uint8 numpy image to base64 PNG string."""
+def _bgr_to_b64(img_bgr) -> str:
+    import cv2
+
     ok, buf = cv2.imencode(".png", img_bgr)
     if not ok:
-        return ""
-    return base64.b64encode(buf.tobytes()).decode("utf-8")
+        raise RuntimeError("PNG encoding failed")
+    return base64.b64encode(buf).decode("ascii")
 
 
-@app.post("/predict")
-async def predict(file: UploadFile = File(...)):
-    if _model is None or _detector is None:
-        raise HTTPException(status_code=503, detail="Model not loaded")
+class _ImageForm(MultiPartParser):
+    # Starlette renamed this threshold in 0.46. Keep bounded uploads in RAM.
+    spool_max_size = max_file_size = MAX_BODY
 
-    try:
-        raw = await file.read()
-        if not raw:
-            raise HTTPException(status_code=400, detail="Empty upload")
+    def on_header_end(self):
+        if len(self._current_part.item_headers) >= 16:
+            raise MultiPartException("Too many multipart headers")
+        super().on_header_end()
 
-        pil = Image.open(io.BytesIO(raw)).convert("RGB")
-        rgb = np.array(pil)
-        frame_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-
-        # Run preprocessing pipeline to get intermediate images
-        pipeline_images: dict[str, str] = {}
+    @asynccontextmanager
+    async def open_form(self):
         try:
-            from src.preprocessing import run_full_pipeline
-            pipe = run_full_pipeline(frame_bgr)
-            pipeline_images = {
-                "original":       _bgr_to_b64(pipe["original"]),
-                "step1_resized":  _bgr_to_b64(pipe["step1_resized"]),
-                "step2_denoised": _bgr_to_b64(pipe["step2_denoised"]),
-                "step3_lab":      _bgr_to_b64(pipe["step3_lab"]),
-                "step4_clahe":    _bgr_to_b64(pipe["step4_clahe"]),
-                "step5_no_hair":  _bgr_to_b64(pipe["step5_no_hair"]),
-            }
-        except Exception:
-            pass  # pipeline images are optional — prediction still works
+            try:
+                form = await self.parse()
+            except (MultiPartException, ValueError, LookupError) as exc:
+                raise HTTPException(400, "Invalid multipart upload") from exc
+            yield form
+        finally:
+            # Starlette tracks buffers before a part is complete. Its own cleanup
+            # covers multipart errors but misses body limits, timeouts and disconnects.
+            for stream in self._files_to_close_on_error:
+                stream.close()
 
-        result = _detector.predict_frame(frame_bgr)
-        cls_name = str(result["class"])
-        class_idx = int(CLASS_NAMES.index(cls_name)) if cls_name in CLASS_NAMES else -1
 
-        return {
+def _predict_sync(stream):
+    import numpy as np
+
+    from src.images import ImageTooLarge, decode_rgb
+    from src.preprocessing import run_full_pipeline
+
+    log_memory("before prediction")
+    try:
+        try:
+            with decode_rgb(stream) as image:
+                frame = np.frombuffer(image.tobytes("raw", "BGR"), dtype=np.uint8).reshape(
+                    image.height, image.width, 3
+                )
+        except ImageTooLarge as exc:
+            raise HTTPException(413, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        pipe = run_full_pipeline(frame, config={"device": "cpu"}, images_only=True)
+        result = _detector.predict_frame(frame, processed_bgr=pipe["step5_no_hair"])
+        del frame
+        images = {key: _bgr_to_b64(pipe[key]) for key in (
+            "step1_resized", "step2_denoised", "step3_lab", "step4_clahe", "step5_no_hair"
+        )}
+        # The original visualization and first step are the same 300px resize.
+        images["original"] = images["step1_resized"]
+        overlay = result["gradcam_overlay_bgr"]
+        encoded = _bgr_to_b64(overlay) if overlay is not None else ""
+        cls_name = result["class"]
+        return JSONResponse({
             "status": "success",
-            "prediction": PREDICTION_LABELS.get(cls_name, cls_name.lower()),
-            "class_index": class_idx,
-            "confidence": float(result["confidence"]),
-            "is_uncertain": bool(result["is_uncertain"]),
-            "probabilities": {k: float(v) for k, v in result["probabilities"].items()},
+            "prediction": PREDICTION_LABELS[cls_name],
+            "class_index": CLASS_NAMES.index(cls_name),
+            "confidence": result["confidence"],
+            "is_uncertain": result["is_uncertain"],
+            "probabilities": result["probabilities"],
             "preprocessing_applied": True,
-            "pipeline_images": pipeline_images,
-            "gradcam": _bgr_to_b64(result["gradcam_overlay_bgr"]) if result.get("gradcam_overlay_bgr") is not None else "",
-            "gradcam_image": f"data:image/png;base64,{_bgr_to_b64(result['gradcam_overlay_bgr'])}" if result.get("gradcam_overlay_bgr") is not None else "",
-        }
-
+            "pipeline_images": images,
+            "gradcam": encoded,
+            "gradcam_image": f"data:image/png;base64,{encoded}" if encoded else "",
+        })
     except HTTPException:
         raise
-    except UnidentifiedImageError:
-        raise HTTPException(status_code=400, detail="Invalid image file")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Prediction failed: {e}")
+    except Exception as exc:
+        print(f"Prediction failed ({type(exc).__name__})", flush=True)
+        raise HTTPException(500, "Prediction or visualization failed") from exc
+    finally:
+        log_memory("after prediction")
 
 
-@app.post("/generate_pdf")
-async def generate_pdf_endpoint(payload: dict):
-    """
-    Generates and streams an official vector A4 Clinical Diagnostic Report PDF.
-    """
+@app.post("/predict", openapi_extra={"requestBody": {"required": True, "content": {
+    "multipart/form-data": {"schema": {"type": "object", "required": ["file"], "properties": {
+        "file": {"type": "string", "format": "binary"}
+    }}}
+}}})
+async def predict(request: Request):
+    if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+        raise HTTPException(415, "Send one multipart image in the file field")
+    parser = _ImageForm(request.headers, request.stream(), max_files=1, max_fields=0)
+    async with parser.open_form() as form:
+        file = form.get("file")
+        if not isinstance(file, UploadFile) or not file.size:
+            raise HTTPException(400, "Expected a nonempty image in the file field")
+        if file.size > MAX_FILE:
+            raise HTTPException(413, "Image exceeds 5 MiB")
+        return await run_in_threadpool(_predict_sync, file.file)
+
+
+@app.post("/generate_pdf", openapi_extra={"requestBody": {"required": True, "content": {
+    "application/json": {"schema": {"type": "object"}}
+}}})
+async def generate_pdf_endpoint(request: Request):
+    # Avoid FastAPI retaining the entire JSON body alongside decoded report images.
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+    return await run_in_threadpool(_pdf_sync, body)
+
+
+def _pdf_sync(body):
+    from src.images import ImageTooLarge
+
+    log_memory("before PDF")
     try:
+        # A report contains two base64 strings and a small amount of metadata.
+        # Bound structural expansion before parsing a large JSON array or object.
+        if sum(body.count(c) for c in (b",", b"[", b"{")) > 1024:
+            raise HTTPException(413, "Report metadata too large")
+        payload = json.loads(body)
+        body.clear()
+        if not isinstance(payload, dict):
+            raise ValueError("Report must be an object")
+        for key, value in payload.items():
+            if key in ("image_base64", "heatmap_base64"):
+                if value is not None and not isinstance(value, str):
+                    raise ValueError("Invalid report image")
+            elif len(key) > 128 or len(str(value)) > 4096:
+                raise HTTPException(413, "Report metadata too large")
+
         from src.pdf_generator import generate_clinical_pdf
-        from fastapi import Response
 
         pdf_bytes = generate_clinical_pdf(payload)
-        report_id = payload.get("report_id", "TR-AI-REPORT")
-
+        report_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(payload.get("report_id", "TR-AI-REPORT")))[:64]
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
             headers={
                 "Content-Disposition": f'attachment; filename="Clinical_Report_{report_id}.pdf"',
                 "Access-Control-Expose-Headers": "Content-Disposition",
-            }
+            },
         )
+    except HTTPException:
+        raise
+    except ImageTooLarge as exc:
+        raise HTTPException(413, str(exc)) from exc
+    except (ValueError, TypeError, AttributeError, RecursionError) as exc:
+        raise HTTPException(400, "Invalid report data or images") from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"PDF generation failed: {exc}")
-
+        print(f"PDF generation failed ({type(exc).__name__})", flush=True)
+        raise HTTPException(500, "PDF generation failed") from exc
+    finally:
+        # Figure and axes references are cyclic. Release image buffers between reports.
+        gc.collect()
+        log_memory("after PDF")

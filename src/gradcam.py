@@ -2,19 +2,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
+from threading import Lock
 
 import cv2
-import matplotlib
-
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import yaml
 
-from src.dataset import build_dataframe, create_fold_dataloaders
-from src.model_factory import build_model
+from src.memory import log_memory
 
 
 def _resolve_module(root: torch.nn.Module, path: str) -> torch.nn.Module:
@@ -51,63 +45,51 @@ class GradCAM:
         self.model = model
         self.model.eval()
         self.target_layer_name = target_layer_name
-        self.activations = None
-        self.gradients = None
-
-        target_layer = _resolve_module(self.model, target_layer_name)
-
-        def _fw_hook(_module, _inp, out):
-            self.activations = out.detach()
-
-        def _bw_hook(_module, grad_input, grad_output):
-            # grad_output is tuple with gradient wrt layer output.
-            self.gradients = grad_output[0].detach()
-
-        self._fw = target_layer.register_forward_hook(_fw_hook)
-        self._bw = target_layer.register_full_backward_hook(_bw_hook)
+        self.target_layer = _resolve_module(self.model, target_layer_name)
+        self._lock = Lock()
 
     def remove_hooks(self):
-        if self._fw is not None:
-            self._fw.remove()
-            self._fw = None
-        if self._bw is not None:
-            self._bw.remove()
-            self._bw = None
+        """Compatibility for research callers. Hooks now live for one forward only."""
 
     def generate(self, input_tensor, class_idx=None) -> np.ndarray:
-        input_tensor.requires_grad = True
-        self.model.zero_grad(set_to_none=True)
-        logits = self.model(input_tensor)
+        return self.generate_with_logits(input_tensor, class_idx)[1]
 
-        if class_idx is None:
-            class_idx = int(torch.argmax(logits, dim=1).item())
+    def generate_with_logits(self, input_tensor, class_idx=None):
+        """Differentiate the class score only with respect to the target output."""
+        with self._lock, torch.enable_grad():
+            log_memory("before Grad-CAM")
+            activation = None
 
-        score = logits[:, class_idx].sum()
-        score.backward(retain_graph=False)
+            def capture(_module, _inputs, output):
+                nonlocal activation
+                # The derivative of the head needs no graph through earlier layers.
+                activation = output.detach().requires_grad_(True)
+                return activation
 
-        if self.activations is None or self.gradients is None:
-            raise RuntimeError("GradCAM hooks did not capture activations/gradients")
-
-        # grads, activations: (B,C,H,W)
-        grads = self.gradients
-        acts = self.activations
-
-        weights = grads.mean(dim=(2, 3), keepdim=True)
-        cam = (weights * acts).sum(dim=1, keepdim=True)
-        cam = torch.relu(cam)
-
-        cam = cam[0, 0].detach().cpu().numpy().astype(np.float32)
-        cam -= cam.min()
-        cam /= (cam.max() + 1e-8)
-
-        h, w = int(input_tensor.shape[2]), int(input_tensor.shape[3])
-        cam = cv2.resize(cam, (w, h), interpolation=cv2.INTER_LINEAR)
-        cam = np.clip(cam, 0.0, 1.0).astype(np.float32)
-        return cam
+            handle = self.target_layer.register_forward_hook(capture)
+            try:
+                logits = self.model(input_tensor)
+                if activation is None:
+                    raise RuntimeError("Grad-CAM target did not run")
+                if class_idx is None:
+                    class_idx = int(logits.argmax(dim=1).item())
+                (gradient,) = torch.autograd.grad(logits[:, class_idx].sum(), activation)
+                with torch.no_grad():
+                    weights = gradient.mean(dim=(2, 3), keepdim=True)
+                    cam = (weights * activation).sum(dim=1).relu_()[0].cpu().numpy()
+                    cam -= cam.min()
+                    cam /= cam.max() + 1e-8
+                    h, w = input_tensor.shape[-2:]
+                    heat = cv2.resize(cam, (w, h), interpolation=cv2.INTER_LINEAR)
+                    return logits.detach(), np.clip(heat, 0, 1).astype(np.float32)
+            finally:
+                handle.remove()
+                activation = None
+                log_memory("after Grad-CAM")
 
     def overlay(self, img_np, heatmap, alpha=0.4) -> np.ndarray:
         img = np.asarray(img_np)
-        if img.ndim == 3 and img.shape[0] in (1, 3):
+        if img.ndim == 3 and img.shape[-1] != 3 and img.shape[0] in (1, 3):
             img = np.transpose(img, (1, 2, 0))
 
         if img.dtype != np.uint8:
@@ -138,6 +120,10 @@ def _tensor_to_rgb_uint8(x: torch.Tensor) -> np.ndarray:
 
 
 def generate_gradcam_grid(model, dataloader, class_names, out_dir, n_per_class=3, model_name="model"):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     device = next(model.parameters()).device
     target_layer = get_target_layer(model_name, model)
     cam = GradCAM(model, target_layer)
@@ -229,6 +215,10 @@ def generate_gradcam_grid(model, dataloader, class_names, out_dir, n_per_class=3
 
 
 if __name__ == "__main__":
+    import yaml
+    from src.dataset import build_dataframe, create_fold_dataloaders
+    from src.model_factory import build_model
+
     cfg_path = Path("config.yaml")
     with open(cfg_path, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)

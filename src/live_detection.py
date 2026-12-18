@@ -1,27 +1,28 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.cuda.amp import autocast
 
-from src.dataset import CLASS_NAMES, get_albumentations_val
-from src.ensemble import EnsembleModel, load_best_checkpoints
+from src.inference import CLASS_NAMES, validation_tensor
 from src.gradcam import GradCAM, get_target_layer
+from src.memory import log_memory
 from src.model_factory import build_model
 from src.preprocessing import preprocess_image
 
 
 class LiveDetector:
-    def __init__(self, model_or_ensemble, config, preprocess_fn=None):
+    def __init__(self, model_or_ensemble, config, preprocess_fn=None, *, device=None, preview_limit=None):
         self.config = config
         self.model_or_ensemble = model_or_ensemble
         self.preprocess_fn = preprocess_fn
+        self.preview_limit = preview_limit
 
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.amp_enabled = bool(config.get("amp", True)) and self.device == "cuda"
 
         live_cfg = config.get("live", {})
@@ -34,7 +35,7 @@ class LiveDetector:
         self.class_names = list(CLASS_NAMES)
         self.healthy_name = "Healthy"
 
-        self.transform = get_albumentations_val(config)
+        self.image_size = int(config["image_size"])
 
         self.is_ensemble = hasattr(model_or_ensemble, "predict") and not isinstance(model_or_ensemble, torch.nn.Module)
 
@@ -51,41 +52,42 @@ class LiveDetector:
 
         self.gradcam = None
         if self.gradcam_enabled and self.model is not None:
-            try:
-                model_name = str(config.get("model", "efficientnet_b3"))
-                layer_name = get_target_layer(model_name, self.model)
-                self.gradcam = GradCAM(self.model, layer_name)
-            except Exception as e:
-                # Keep live mode running even if Grad-CAM hook setup fails.
-                print(f"GRADCAM SETUP ERROR: {e}")
-                self.gradcam = None
+            model_name = str(config.get("model", "efficientnet_b3"))
+            self.gradcam = GradCAM(self.model, get_target_layer(model_name, self.model))
 
-    def _prepare_input(self, frame_bgr: np.ndarray) -> torch.Tensor:
+    def _prepare_input(self, frame_bgr: np.ndarray, processed_bgr=None) -> torch.Tensor:
         if frame_bgr is None or frame_bgr.size == 0:
             raise ValueError("Empty frame")
 
-        if self.preprocess_fn is not None:
+        if processed_bgr is not None and self.preprocess_fn is None and self.use_hair and self.use_clahe:
+            proc_bgr = processed_bgr
+        elif self.preprocess_fn is not None:
             proc_bgr = self.preprocess_fn(frame_bgr)
         else:
             proc_bgr = preprocess_image(frame_bgr, apply_hair=self.use_hair, apply_clahe=self.use_clahe)
 
         rgb = cv2.cvtColor(proc_bgr, cv2.COLOR_BGR2RGB)
-        x = self.transform(image=rgb)["image"].unsqueeze(0)
+        x = validation_tensor(rgb, self.image_size).unsqueeze(0)
         return x.to(self.device, non_blocking=True)
 
     def _infer_probs(self, x: torch.Tensor) -> torch.Tensor:
-        with torch.no_grad():
-            with autocast(enabled=self.amp_enabled):
-                if self.is_ensemble:
-                    probs = self.ensemble.predict(x)
-                else:
-                    logits = self.model(x)
-                    probs = F.softmax(logits, dim=1)
-        return probs
+        amp = torch.autocast("cuda") if self.amp_enabled else nullcontext()
+        with torch.inference_mode(), amp:
+            if self.is_ensemble:
+                return self.ensemble.predict(x)
+            return F.softmax(self.model(x), dim=1)
 
-    def predict_frame(self, frame_bgr: np.ndarray) -> dict:
-        x = self._prepare_input(frame_bgr)
-        probs = self._infer_probs(x)
+    def predict_frame(self, frame_bgr: np.ndarray, *, processed_bgr=None) -> dict:
+        x = self._prepare_input(frame_bgr, processed_bgr)
+        heat = None
+        if self.gradcam is not None and not self.is_ensemble and not self.amp_enabled:
+            logits, heat = self.gradcam.generate_with_logits(x)
+            probs = F.softmax(logits, dim=1)
+        else:
+            # Preserve ensemble calibration and the original mixed-precision classification.
+            probs = self._infer_probs(x)
+        if probs.shape != (1, len(self.class_names)) or not torch.isfinite(probs).all():
+            raise RuntimeError("Invalid model output")
 
         conf, cls_idx = probs.max(dim=1)
         conf_v = float(conf.item())
@@ -105,14 +107,16 @@ class LiveDetector:
 
         gradcam_overlay_bgr = None
         if self.gradcam is not None:
-            try:
+            if heat is None:
                 heat = self.gradcam.generate(x, class_idx=idx_v)
-                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                ov_rgb = self.gradcam.overlay(rgb, heat, alpha=self.gradcam_alpha)
-                gradcam_overlay_bgr = cv2.cvtColor(ov_rgb, cv2.COLOR_RGB2BGR)
-            except Exception as e:
-                print(f"GRADCAM ERROR: {e}")
-                gradcam_overlay_bgr = None
+            preview = frame_bgr
+            if self.preview_limit and max(frame_bgr.shape[:2]) > self.preview_limit:
+                scale = self.preview_limit / max(frame_bgr.shape[:2])
+                size = tuple(max(1, round(n * scale)) for n in frame_bgr.shape[1::-1])
+                preview = cv2.resize(frame_bgr, size, interpolation=cv2.INTER_AREA)
+            rgb = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
+            ov_rgb = self.gradcam.overlay(rgb, heat, alpha=self.gradcam_alpha)
+            gradcam_overlay_bgr = cv2.cvtColor(ov_rgb, cv2.COLOR_RGB2BGR)
 
         return {
             "class": cls_name,
@@ -207,11 +211,10 @@ class LiveDetector:
         return self.predict_frame(frame)
 
 
-def _load_single_model(config: dict, model_name: str, fold: int = 0):
+def _load_single_model(config: dict, model_name: str, fold: int = 0, *, release_path: Path | None = None):
     num_classes = int(config.get("num_classes", 9))
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    model = build_model(model_name, num_classes=num_classes, pretrained=False).to(device)
+    release = release_path is not None
+    device = "cpu" if release else ("cuda" if torch.cuda.is_available() else "cpu")
 
     out_root = Path(config.get("data", {}).get("output_dir", "outputs"))
     candidates = [
@@ -219,21 +222,58 @@ def _load_single_model(config: dict, model_name: str, fold: int = 0):
         out_root / model_name / f"fold_{fold}" / "latest.pth",
         out_root / "models" / model_name / f"fold_{fold}" / "best.pth",
     ]
-    ckpt_path = next((p for p in candidates if p.exists()), None)
+    ckpt_path = release_path or next((p for p in candidates if p.exists()), None)
     if ckpt_path is None:
         raise FileNotFoundError(f"Checkpoint not found for {model_name} (fold {fold})")
 
-    ckpt = torch.load(ckpt_path, map_location=device)
-    state = ckpt.get("model_state", ckpt) if isinstance(ckpt, dict) else ckpt
-    model.load_state_dict(state, strict=False)
-    model.eval()
+    log_memory("before architecture creation")
+    if release:
+        # Import before the meta context. Torchvision registers real CPU operators at import.
+        import torchvision.models
+
+        log_memory("after torchvision import")
+        # No random parameter storage. The verified CPU tensors will be assigned directly.
+        with torch.device("meta"):
+            model = build_model(model_name, num_classes, pretrained=False, backbone="torchvision")
+    else:
+        model = build_model(model_name, num_classes=num_classes, pretrained=False)
+    log_memory("after architecture creation")
+
+    log_memory("before checkpoint deserialization")
+    options = {"mmap": True} if release else {}
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True, **options)
+    log_memory("after checkpoint deserialization")
+    if not isinstance(ckpt, dict) or ckpt.get("model_name", model_name) != model_name:
+        raise ValueError("Incorrect checkpoint format or model name")
+    if ckpt.get("fold", fold) != fold:
+        raise ValueError("Incorrect checkpoint fold")
+    state = ckpt.get("model_state", ckpt)
+    expected = model.state_dict()
+    # PyTorch may fill missing batch counters for older checkpoints even in strict mode.
+    if not isinstance(state, dict) or state.keys() != expected.keys():
+        raise ValueError(f"Checkpoint keys do not match {model_name} backbone and head")
+    for key, tensor in state.items():
+        if (not isinstance(tensor, torch.Tensor) or tensor.shape != expected[key].shape
+                or tensor.dtype != expected[key].dtype):
+            raise ValueError(f"Incompatible checkpoint tensor: {key}")
+    if release:
+        model.load_state_dict(state, strict=True, assign=True)
+        model.requires_grad_(False)
+    else:
+        model.load_state_dict(state, strict=True)
+    del expected, state, ckpt
+    model.to(device).eval()
+    log_memory("after state dictionary loading")
 
     print(f"Loaded model {model_name} from {ckpt_path}")
     return model
 
 
-def load_runtime_predictor(config: dict, model_name: str = "efficientnet_b3", use_ensemble: bool = False, fold: int = 0):
+def load_runtime_predictor(config: dict, model_name: str = "efficientnet_b3", use_ensemble: bool = False, fold: int = 0,
+                           *, release_path: Path | None = None):
     if use_ensemble:
+        from src.ensemble import EnsembleModel, load_best_checkpoints
+
         archs = config.get("architectures")
         if not archs:
             archs = ["efficientnet_b3", "inception_v3", "convnext_tiny"]
@@ -263,4 +303,4 @@ def load_runtime_predictor(config: dict, model_name: str = "efficientnet_b3", us
 
         return EnsembleModel(models=models, weights=weights, temperatures=temperatures)
 
-    return _load_single_model(config, model_name=model_name, fold=fold)
+    return _load_single_model(config, model_name=model_name, fold=fold, release_path=release_path)

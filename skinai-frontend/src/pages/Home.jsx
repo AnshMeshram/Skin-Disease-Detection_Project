@@ -36,10 +36,18 @@ export default function Home({ apiOnline }) {
     setResult(null);
     setActiveStep(-1);
     setPipelineResult(null);
-    setImageUrl(URL.createObjectURL(file));
+    setImageUrl(null);
 
     try {
       const res = await predictImage(file);
+      // Both the browser PDF writer and the server fallback expect image data.
+      const imageData = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      setImageUrl(imageData);
       animatePipeline(res);
       // Wait for pipeline to finish before showing results
       setTimeout(() => {
